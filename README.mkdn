@@ -82,12 +82,6 @@ considered fairly collision-resistant, two files with the same size and BLAKE3
 hash are _very likely_ to have the same exact contents. The `--paranoid` mode
 should not generally be necessary, and is somewhat slower.
 
-**Unix users:** Currently, `drupes` considers two files to be duplicates even if
-they are hardlinked to the same inode. This is deliberate; I developed the tool
-to winnow down a photo library, not to conserve disk space. If this bugs you,
-I'd be open to adding a switch to control it!
-
-
 ## Performance
 
 I haven't put a lot of work into optimizing performance, but by slapping

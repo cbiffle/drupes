@@ -47,6 +47,15 @@ struct Drupes {
     #[clap(long)]
     delete: bool,
 
+    /// Don't consider files that have the same device number and inode number
+    /// as a file that has already been seen. With this option, drupes considers
+    /// only one of the filenames for a file that has multiple names, and will
+    /// not report duplicates for files that are hardlinked to the same backing
+    /// storage.
+    #[cfg(unix)]
+    #[clap(short, long)]
+    unique: bool,
+
     /// Enable additional output about what the program is doing.
     #[clap(short, long)]
     verbose: bool,
@@ -54,6 +63,15 @@ struct Drupes {
     /// List of directories to search, recursively, for duplicate files; if
     /// omitted, the current directory is searched.
     roots: Vec<PathBuf>,
+}
+
+/// Uniquely identifies a file (which might be reachable from several paths) on
+/// Unix-like systems.
+#[cfg(unix)]
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct FileId {
+    device: u64,
+    inode: u64,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -81,6 +99,10 @@ fn main() -> anyhow::Result<()> {
     // much cheaper than reading its contents, and in practice file sizes are
     // _relatively_ unique.
     let mut paths: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
+
+    #[cfg(unix)]
+    let mut seen = std::collections::BTreeSet::new();
+
     for root in &args.roots {
         if args.verbose {
             eprintln!("{:?} starting walk of {}",
@@ -94,6 +116,19 @@ fn main() -> anyhow::Result<()> {
                 .with_context(|| format!("problem getting metadata for {}",
                         entry.path().display()))?;
             if meta.is_file() && (meta.len() > 0 || args.empty) {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+
+                    if args.unique {
+                        // Check if we're reaching this file by another path,
+                        // and skip it if so.
+                        let id = FileId { device: meta.dev(), inode: meta.ino() };
+                        if !seen.insert(id) {
+                            continue;
+                        }
+                    }
+                }
                 paths.entry(meta.len())
                     .or_default()
                     .push(entry.path().to_owned());

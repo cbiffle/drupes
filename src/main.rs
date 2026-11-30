@@ -2,10 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use std::{collections::{BTreeMap, HashMap}, fs::File, io::{BufReader, Read, Seek}, path::{Path, PathBuf}, time::Instant};
+use std::{cmp::Ordering, collections::{BTreeMap, HashMap, hash_map}, fs::File, hash::Hash, io::{BufReader, Read, Seek}, mem::swap, path::{Path, PathBuf}, time::Instant};
 
 use anyhow::{bail, Context as _};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use rayon::prelude::*;
 use size::Size;
 use jwalk::WalkDir;
@@ -31,6 +31,14 @@ struct Drupes {
     /// printed filenames are files to consider removing.
     #[clap(short('f'), long)]
     omit_first: bool,
+
+    /// Sort method for determining which file in a set of duplicates is
+    /// "first." Since file contents are identical, sorting is based only on the
+    /// path and how the path was found. This can be provided more than once, or
+    /// have multiple values separated by commas, in which case methods will be
+    /// applied in the order given to resolve ties.
+    #[clap(short, long, value_delimiter = ',', default_value = "root,lex-asc")]
+    sort: Vec<Sort>,
 
     /// Instead of listing or operating on duplicates, print a summary of what
     /// was found.
@@ -66,6 +74,17 @@ struct Drupes {
     roots: Vec<PathBuf>,
 }
 
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum Sort {
+    /// Order paths found through earlier command line arguments before paths
+    /// found through later arguments.
+    Root,
+    /// Order shorter paths before longer paths.
+    LenAsc,
+    /// Order paths ASCIIbetically.
+    LexAsc,
+}
+
 /// Uniquely identifies a file (which might be reachable from several paths) on
 /// Unix-like systems.
 #[cfg(unix)]
@@ -73,6 +92,12 @@ struct Drupes {
 struct FileId {
     device: u64,
     inode: u64,
+}
+
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+struct AnnotatedPath {
+    path: PathBuf,
+    root_index: usize,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -99,12 +124,12 @@ fn main() -> anyhow::Result<()> {
     // We do this because, generally speaking, getting the size of a file is
     // much cheaper than reading its contents, and in practice file sizes are
     // _relatively_ unique.
-    let mut paths: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
+    let mut paths: BTreeMap<u64, Vec<AnnotatedPath>> = BTreeMap::new();
 
     #[cfg(unix)]
     let mut seen = std::collections::BTreeSet::new();
 
-    for root in &args.roots {
+    for (root_index, root) in args.roots.iter().enumerate() {
         if args.verbose {
             eprintln!("{:?} starting walk of {}",
                 start.elapsed(), root.display());
@@ -130,9 +155,14 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
+                let p = entry.path();
+
                 paths.entry(meta.len())
                     .or_default()
-                    .push(entry.path());
+                    .push(AnnotatedPath {
+                        path: p.clone(),
+                        root_index,
+                    });
             }
         }
     }
@@ -166,17 +196,17 @@ fn main() -> anyhow::Result<()> {
     // This is constructed as a Rayon pipeline because (1) I find it reasonably
     // clear this way once I got used to it and (2) it's by far the
     // easiest-to-reach "go faster button."
-    let hashed_files: HashMap<blake3::Hash, Vec<&Path>> = paths.par_iter()
+    let hashed_files: HashMap<blake3::Hash, Vec<&AnnotatedPath>> = paths.par_iter()
         // Flatten the map into an iterator of paths to hash with filesize
-        .flat_map(|(size, paths)| paths.par_iter().map(|x| (x.as_path(), *size)))
+        .flat_map(|(size, paths)| paths.par_iter().map(|x| (x, *size)))
         // Hash each path, producing a (path, hash) pair. Note that this can
         // fail to access the filesystem.
         //
         // We use `map_with` here to allocate exactly one I/O buffer per backing
         // Rayon thread, instead of one per closure, because I'm neurotic.
         .map_with(vec![0u8; PREHASH_SIZE], |buf, (path, size)| {
-            let mut f = File::open(path)
-                .with_context(|| format!("unable to open: {}", path.display()))?;
+            let mut f = File::open(&path.path)
+                .with_context(|| format!("unable to open: {}", path.path.display()))?;
 
             // If the file is shorter than `PREHASH_SIZE` truncate the buffer
             // to ignore the unwritten bytes in the hash.
@@ -207,18 +237,13 @@ fn main() -> anyhow::Result<()> {
         // Many hash-groups will only contain one path, and will be filtered out
         // below. Any group containing multiple paths needs to be hashed more
         // fully in the next pass.
-        .fold(HashMap::<blake3::Hash, Vec<&Path>>::new, |mut map, (hash, path)| {
+        .fold(HashMap::<blake3::Hash, Vec<&AnnotatedPath>>::new, |mut map, (hash, path)| {
             map.entry(hash).or_default().push(path);
             map
         })
         // Collapse the stream of hashmaps into one, merging hash groups as
         // required.
-        .reduce(HashMap::new, |mut a, b| {
-            for (k, v) in b {
-                a.entry(k).or_default().extend(v);
-            }
-            a
-        });
+        .reduce(HashMap::new, merge_hash_maps);
 
     let unique_prehash_groups = hashed_files.len();
 
@@ -240,7 +265,7 @@ fn main() -> anyhow::Result<()> {
     //
     // For any files whose first `PREHASH_SIZE` bytes match at least one other
     // file, hash the entire contents to scan for differences later on.
-    let mut hashed_files = hashed_files.into_par_iter()
+    let hashed_files = hashed_files.into_par_iter()
         // Ignore groups with only one member.
         .filter(|(_, paths)| paths.len() > 1)
         // Flatten the `prehash => vec of paths` map to a stream of `prehash,
@@ -264,8 +289,8 @@ fn main() -> anyhow::Result<()> {
         // For files smaller than `PREHASH_SIZE`, we immediately finalize the
         // keyed hash without reading anything.
         .map(|(prehash, path)| {
-            let mut f = File::open(path)
-                .with_context(|| format!("unable to open: {}", path.display()))?;
+            let mut f = File::open(&path.path)
+                .with_context(|| format!("unable to open: {}", path.path.display()))?;
             let mut hasher = blake3::Hasher::new_keyed(prehash.as_bytes());
 
             // Small files have already been completely hashed. Skip them.
@@ -288,21 +313,16 @@ fn main() -> anyhow::Result<()> {
         })
         // Collect groups of (path, hash) pairs and collate them by hash. This
         // is identical to the end of Pass Two.
-        .fold(HashMap::<_, Vec<&Path>>::new, |mut map, (hash, path)| {
+        .fold(HashMap::<_, Vec<&AnnotatedPath>>::new, |mut map, (hash, path)| {
             map.entry(hash).or_default().push(path);
             map
         })
         // Collapse the stream of hashmaps into one, merging hash groups as
         // required. This is also identical to the end of Pass Two.
-        .reduce(HashMap::new, |mut a, b| {
-            for (k, v) in b {
-                a.entry(k).or_default().extend(v);
-            }
-            a
-        });
+        .reduce(HashMap::new, merge_hash_maps);
 
     if args.verbose {
-        eprintln!("{:?} pass three complete, generating results",
+        eprintln!("{:?} pass three complete",
             start.elapsed());
     }
 
@@ -328,7 +348,7 @@ fn main() -> anyhow::Result<()> {
                 // Arbitrarily choose the first file in each group as a
                 // "representative."
                 let first = &files[0];
-                let first_f = File::open(first)?;
+                let first_f = File::open(&first.path)?;
                 let first_meta = first_f.metadata()?;
                 let mut first_f = BufReader::new(first_f);
 
@@ -337,7 +357,7 @@ fn main() -> anyhow::Result<()> {
                     // ...starting from the beginning of the first file, please.
                     first_f.rewind()?;
 
-                    let other_f = File::open(other)?;
+                    let other_f = File::open(&other.path)?;
                     let other_meta = other_f.metadata()?;
                     let mut other_f = BufReader::new(other_f);
 
@@ -347,8 +367,8 @@ fn main() -> anyhow::Result<()> {
                     // in mind.
                     if first_meta.len() != other_meta.len() {
                         bail!("files no longer have same length:\n{}\n{}",
-                            first.display(),
-                            other.display());
+                            first.path.display(),
+                            other.path.display());
                     }
 
                     // Read one byte at a time from each file, comparing each
@@ -363,14 +383,18 @@ fn main() -> anyhow::Result<()> {
                         other_f.read_exact(&mut buf2)?;
                         if buf1 != buf2 {
                             bail!("files differ (blake3 collision found?):\n{}\n{}",
-                                first.display(),
-                                other.display());
+                                first.path.display(),
+                                other.path.display());
                         }
                     }
                 }
                 Ok(())
             })?;
         eprintln!("files really are duplicates");
+        if args.verbose {
+            eprintln!("{:?} paranoid check complete",
+                start.elapsed());
+        }
     }
 
     if args.summarize {
@@ -393,7 +417,7 @@ fn main() -> anyhow::Result<()> {
         let dupe_size = hashed_files.values()
             .filter(|files| files.len() > 1)
             .try_fold(0, |sum, files| {
-                std::fs::metadata(files[0])
+                std::fs::metadata(&files[0].path)
                     .map(|meta| sum + meta.len() * (files.len() as u64 - 1))
             })?;
         // Convenient unit formatting:
@@ -405,13 +429,50 @@ fn main() -> anyhow::Result<()> {
             {unique_size_classes} size classes");
         println!("prehashing identified {unique_prehash_groups} groups");
     } else {
-        // Print filenames of each duplicate-group.
-        for files in hashed_files.values_mut() {
-            if files.len() > 1 {
-                // Our files have arrived in a nondeterministic order due to our
-                // use of concurrency. Let's fix that.
-                files.sort();
+        // Not summarizing, operating on each duplicate file.
 
+        // Begin by flattening our hash-keyed map into a Vec<Vec<_>>.
+        let mut groups = hashed_files.into_values().collect::<Vec<_>>();
+
+        // Sort the contents of each duplicate-group using the user-provided
+        // sort priority.
+        if args.verbose {
+            eprintln!("{:?} applying prioritization",
+                start.elapsed());
+        }
+        for files in &mut groups {
+            files.sort_by(|a, b| {
+                args.sort.iter().fold(Ordering::Equal, |o, s| o.then_with(|| {
+                    match s {
+                        Sort::Root => {
+                            a.root_index.cmp(&b.root_index)
+                        }
+                        Sort::LenAsc => {
+                            a.path.as_os_str().len().cmp(&b.path.as_os_str().len())
+                        }
+                        Sort::LexAsc => {
+                            a.path.as_os_str().cmp(b.path.as_os_str())
+                        }
+                    }
+                }))
+            });
+        }
+
+        // Now, sort the overall groups so the output order is deterministic.
+        if args.verbose {
+            eprintln!("{:?} making order deterministic",
+                start.elapsed());
+        }
+        groups.sort();
+
+        if args.verbose {
+            eprintln!("{:?} starting print",
+                start.elapsed());
+        }
+
+        // Print filenames of each duplicate-group.
+        for files in &groups {
+            if files.len() > 1 {
                 let mut files = files.iter();
                 // Implement the omit-first flag by skipping:
                 if args.omit_first {
@@ -419,29 +480,64 @@ fn main() -> anyhow::Result<()> {
                 }
 
                 for f in files {
-                    println!("{}", f.display());
+                    println!("{}", f.path.display());
                 }
                 if !args.omit_first {
                     println!();
                 }
             }
         }
-    }
 
-    if args.delete {
-        // The scary delete mode!
-        for files in hashed_files.values() {
-            if files.len() > 1 {
-                for f in &files[1..] {
-                    println!("deleting: {}", f.display());
-                    if let Err(e) = std::fs::remove_file(f) {
-                        eprintln!("error deleting {}: {e}", f.display());
+        if args.delete {
+            // The scary delete mode!
+            for files in &groups {
+                if files.len() > 1 {
+                    for f in &files[1..] {
+                        println!("deleting: {}", f.path.display());
+                        if let Err(e) = std::fs::remove_file(&f.path) {
+                            eprintln!("error deleting {}: {e}", f.path.display());
+                        }
                     }
                 }
             }
         }
+    }
 
+    if args.verbose {
+        eprintln!("{:?} all done",
+            start.elapsed());
     }
 
     Ok(())
+}
+
+/// Combine two hashmaps. In cases where a key is present in both hash maps,
+/// concatenate the values.
+///
+/// The order of concatenation is not defined, to allow some flexibility in
+/// the implementation.
+fn merge_hash_maps<K: Eq + Hash, V>(
+    mut a: HashMap<K, Vec<V>>,
+    mut b: HashMap<K, Vec<V>>,
+) -> HashMap<K, Vec<V>> {
+    // Make sure we're folding the smaller map into the larger one.
+    if b.len() > a.len() {
+        swap(&mut a, &mut b);
+    }
+    // Process each key-value pair in the smaller map.
+    for (k, mut v) in b {
+        match a.entry(k) {
+            hash_map::Entry::Vacant(vac) => { vac.insert(v); }
+            hash_map::Entry::Occupied(mut occ) => {
+                let existing = occ.get_mut();
+                // Try to always extend the longer vec with the shorter one.
+                if existing.len() < v.len() {
+                    swap(existing, &mut v);
+                }
+                existing.extend(v);
+            }
+        }
+    }
+
+    a
 }

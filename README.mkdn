@@ -37,27 +37,66 @@ $ drupes ~/src/sdcc280
 ## Command line usage
 
 ```
-Finds duplicate files and optionally deletes them
-
 Usage: drupes [OPTIONS] [ROOTS]...
 
 Arguments:
-  [ROOTS]...  List of directories to search, recursively, for duplicate files; if
-              omitted, the current directory is searched
+  [ROOTS]...
+          List of directories to search, recursively, for duplicate
+          files; if omitted, the current directory is searched
 
 Options:
-  -e, --empty       Also consider empty files, which will report all empty files
-                    except one as duplicate (which is rarely what you want)
-  -f, --omit-first  Don't print the first filename in a set of duplicates, so that
-                    all the printed filenames are files to consider removing
-  -m, --summarize   Instead of listing duplicates, print a summary of what was
-                    found
-  -p, --paranoid    Engages "paranoid mode" and performs byte-for-byte comparisons
-                    of files, in case you've found the first real-world BLAKE3
-                    hash collision (please publish it if so)
-      --delete      Try to delete all duplicates but one, skipping any files that
-                    cannot be deleted for whatever reason
-  -h, --help        Print help
+  -e, --empty
+          Also consider empty files, which will report all empty files
+          except one as duplicate; by default, empty files are
+          ignored, because this is rarely what you actually want
+
+  -f, --omit-first
+          Don't print the first filename in a set of duplicates, so
+          that all the printed filenames are files to consider
+          removing
+
+  -s, --sort <SORT>
+          Sort method for determining which file in a set of
+          duplicates is "first." Since file contents are identical,
+          sorting is based only on the path and how the path was
+          found. This can be provided more than once, or have multiple
+          values separated by commas, in which case methods will be
+          applied in the order given to resolve ties
+
+          [default: root,lex-asc]
+
+          Possible values:
+          - root:    Order paths found through earlier command line
+            arguments before paths found through later arguments
+          - len-asc: Order shorter paths before longer paths
+          - lex-asc: Order paths ASCIIbetically
+
+  -m, --summarize
+          Instead of listing or operating on duplicates, print a
+          summary of what was found
+
+  -p, --paranoid
+          Engages "paranoid mode" and performs byte-for-byte
+          comparisons of files, in case you've found the first
+          real-world BLAKE3 hash collision (please publish it if so)
+
+      --delete
+          Try to delete all duplicates but one, skipping any files
+          that cannot be deleted for whatever reason (cannot be
+          combined with --summarize/-m)
+
+  -u, --unique
+          Don't consider files that have the same device number and
+          inode number as a file that has already been seen. With this
+          option, drupes considers only one of the filenames for a
+          file that has multiple names, and will not report duplicates
+          for files that are hardlinked to the same backing storage
+
+  -v, --verbose
+          Enable additional output about what the program is doing
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 ## What's a duplicate file?

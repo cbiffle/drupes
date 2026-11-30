@@ -32,7 +32,8 @@ struct Drupes {
     #[clap(short('f'), long)]
     omit_first: bool,
 
-    /// Instead of listing duplicates, print a summary of what was found.
+    /// Instead of listing or operating on duplicates, print a summary of what
+    /// was found.
     #[clap(short('m'), long)]
     summarize: bool,
 
@@ -43,8 +44,8 @@ struct Drupes {
     paranoid: bool,
 
     /// Try to delete all duplicates but one, skipping any files that cannot be
-    /// deleted for whatever reason.
-    #[clap(long)]
+    /// deleted for whatever reason (cannot be combined with --summarize/-m)
+    #[clap(long, conflicts_with("summarize"))]
     delete: bool,
 
     /// Don't consider files that have the same device number and inode number

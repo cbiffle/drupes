@@ -2,7 +2,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use std::{cmp::Ordering, collections::{BTreeMap, HashMap, hash_map}, fs::File, hash::Hash, io::{BufReader, Read, Seek}, mem::swap, path::{Path, PathBuf}, time::Instant};
+use std::time::Instant;
+use std::path::PathBuf;
+use std::mem::swap;
+use std::hash::Hash;
+use std::fs::File;
+use std::io::{BufReader, Read, Seek};
+use std::collections::{BTreeMap, HashMap, hash_map};
+use std::cmp::Ordering;
+use std::fmt::Debug;
 
 use anyhow::{bail, Context as _};
 use clap::{Parser, ValueEnum};

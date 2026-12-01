@@ -232,15 +232,7 @@ fn main() -> anyhow::Result<()> {
         })
         // Squawk about any reads that failed, and remove them from further
         // consideration.
-        .filter_map(|result| {
-            match result {
-                Ok(data) => Some(data),
-                Err(e) => {
-                    eprintln!("{e:?}");
-                    None
-                }
-            }
-        })
+        .filter_map(squawk_errors)
         // Take the stream of (hash, path) pairs and collate them by hash,
         // producing "hash groups."
         //
@@ -316,15 +308,7 @@ fn main() -> anyhow::Result<()> {
         })
         // Squawk about any reads that failed, and remove them from further
         // consideration.
-        .filter_map(|result| {
-            match result {
-                Ok(data) => Some(data),
-                Err(e) => {
-                    eprintln!("{e}");
-                    None
-                }
-            }
-        })
+        .filter_map(squawk_errors)
         // Collect groups of (path, hash) pairs and collate them by hash. This
         // is identical to the end of Pass Two.
         .fold(HashMap::<_, Vec<&AnnotatedPath>>::new, |mut map, (hash, path)| {
@@ -554,4 +538,14 @@ fn merge_hash_maps<K: Eq + Hash, V>(
     }
 
     a
+}
+
+fn squawk_errors<T, E: Debug>(result: Result<T, E>) -> Option<T> {
+    match result {
+        Ok(data) => Some(data),
+        Err(e) => {
+            eprintln!("{e:?}");
+            None
+        }
+    }
 }

@@ -92,6 +92,14 @@ Options:
           file that has multiple names, and will not report duplicates
           for files that are hardlinked to the same backing storage
 
+  -j, --num-threads <NUM_THREADS>
+          Set the number of threads used for execution of I/O. A large
+          number of threads may be useful for systems with many CPUs
+          and fast storage, but too many threads can bog down
+          operation on slower devices, particularly spinning-rust
+          disks that take time to seek. The default is to start one
+          thread per CPU
+
   -v, --verbose
           Enable additional output about what the program is doing
 

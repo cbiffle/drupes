@@ -6,7 +6,7 @@ use std::{cmp::Ordering, collections::{BTreeMap, HashMap, hash_map}, fs::File, h
 
 use anyhow::{bail, Context as _};
 use clap::{Parser, ValueEnum};
-use rayon::prelude::*;
+use rayon::{ThreadPoolBuilder, prelude::*};
 use size::Size;
 use jwalk::WalkDir;
 
@@ -65,6 +65,14 @@ struct Drupes {
     #[clap(short, long)]
     unique: bool,
 
+    /// Set the number of threads used for execution of I/O. A large number of
+    /// threads may be useful for systems with many CPUs and fast storage, but
+    /// too many threads can bog down operation on slower devices, particularly
+    /// spinning-rust disks that take time to seek. The default is to start one
+    /// thread per CPU.
+    #[clap(short('j'), long)]
+    num_threads: Option<usize>,
+
     /// Enable additional output about what the program is doing.
     #[clap(short, long)]
     verbose: bool,
@@ -109,6 +117,12 @@ fn main() -> anyhow::Result<()> {
         // Search the current directory by default.
         args.roots.push(".".into());
     }
+
+    let mut pool_builder = ThreadPoolBuilder::new();
+    if let Some(nt) = args.num_threads {
+        pool_builder = pool_builder.num_threads(nt);
+    }
+    pool_builder.build_global()?;
 
     // PASS ONE
     //

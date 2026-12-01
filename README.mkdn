@@ -45,6 +45,19 @@ Arguments:
           files; if omitted, the current directory is searched
 
 Options:
+  -m, --summarize
+          Instead of listing or operating on duplicates, print a
+          summary of what was found
+
+      --delete
+          Try to delete all duplicates but one, skipping any files
+          that cannot be deleted for whatever reason (cannot be
+          combined with --summarize/-m)
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Filtering and Sort:
   -e, --empty
           Also consider empty files, which will report all empty files
           except one as duplicate; by default, empty files are
@@ -71,26 +84,18 @@ Options:
           - len-asc: Order shorter paths before longer paths
           - lex-asc: Order paths ASCIIbetically
 
-  -m, --summarize
-          Instead of listing or operating on duplicates, print a
-          summary of what was found
-
-  -p, --paranoid
-          Engages "paranoid mode" and performs byte-for-byte
-          comparisons of files, in case you've found the first
-          real-world BLAKE3 hash collision (please publish it if so)
-
-      --delete
-          Try to delete all duplicates but one, skipping any files
-          that cannot be deleted for whatever reason (cannot be
-          combined with --summarize/-m)
-
   -u, --unique
           Don't consider files that have the same device number and
           inode number as a file that has already been seen. With this
           option, drupes considers only one of the filenames for a
           file that has multiple names, and will not report duplicates
           for files that are hardlinked to the same backing storage
+
+Extras:
+  -p, --paranoid
+          Engages "paranoid mode" and performs byte-for-byte
+          comparisons of files, in case you've found the first
+          real-world BLAKE3 hash collision (please publish it if so)
 
   -j, --num-threads <NUM_THREADS>
           Set the number of threads used for execution of I/O. A large
@@ -102,9 +107,6 @@ Options:
 
   -v, --verbose
           Enable additional output about what the program is doing
-
-  -h, --help
-          Print help (see a summary with '-h')
 ```
 
 ## What's a duplicate file?

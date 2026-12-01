@@ -32,12 +32,12 @@ struct Drupes {
     /// Also consider empty files, which will report all empty files except one
     /// as duplicate; by default, empty files are ignored, because this is
     /// rarely what you actually want.
-    #[clap(short, long)]
+    #[clap(short, long, help_heading = "Filtering and Sort")]
     empty: bool,
 
     /// Don't print the first filename in a set of duplicates, so that all the
     /// printed filenames are files to consider removing.
-    #[clap(short('f'), long)]
+    #[clap(short('f'), long, help_heading = "Filtering and Sort")]
     omit_first: bool,
 
     /// Sort method for determining which file in a set of duplicates is
@@ -46,6 +46,7 @@ struct Drupes {
     /// have multiple values separated by commas, in which case methods will be
     /// applied in the order given to resolve ties.
     #[clap(short, long, value_delimiter = ',', default_value = "root,lex-asc")]
+    #[clap(help_heading = "Filtering and Sort")]
     sort: Vec<Sort>,
 
     /// Instead of listing or operating on duplicates, print a summary of what
@@ -56,7 +57,7 @@ struct Drupes {
     /// Engages "paranoid mode" and performs byte-for-byte comparisons of files,
     /// in case you've found the first real-world BLAKE3 hash collision (please
     /// publish it if so)
-    #[clap(short, long)]
+    #[clap(short, long, help_heading = "Extras")]
     paranoid: bool,
 
     /// Try to delete all duplicates but one, skipping any files that cannot be
@@ -70,7 +71,7 @@ struct Drupes {
     /// not report duplicates for files that are hardlinked to the same backing
     /// storage.
     #[cfg(unix)]
-    #[clap(short, long)]
+    #[clap(short, long, help_heading = "Filtering and Sort")]
     unique: bool,
 
     /// Set the number of threads used for execution of I/O. A large number of
@@ -78,11 +79,11 @@ struct Drupes {
     /// too many threads can bog down operation on slower devices, particularly
     /// spinning-rust disks that take time to seek. The default is to start one
     /// thread per CPU.
-    #[clap(short('j'), long)]
+    #[clap(short('j'), long, help_heading = "Extras")]
     num_threads: Option<usize>,
 
     /// Enable additional output about what the program is doing.
-    #[clap(short, long)]
+    #[clap(short, long, help_heading = "Extras")]
     verbose: bool,
 
     /// List of directories to search, recursively, for duplicate files; if

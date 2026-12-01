@@ -152,19 +152,30 @@ fn main() -> anyhow::Result<()> {
     #[cfg(unix)]
     let mut seen = std::collections::BTreeSet::new();
 
+    let mut total_dirents = 0;
+    let mut total_files = 0;
+
     for (root_index, root) in args.roots.iter().enumerate() {
         if args.verbose {
-            eprintln!("{:?} starting walk of {}",
+            eprintln!("{:?} starting walk of root {root_index}: {}",
                 start.elapsed(), root.display());
         }
 
         for entry in WalkDir::new(root) {
+            total_dirents += 1;
+
             let entry = entry
                 .with_context(|| format!("problem reading dirent in {}", root.display()))?;
             let meta = entry.metadata()
                 .with_context(|| format!("problem getting metadata for {}",
                         entry.path().display()))?;
-            if meta.is_file() && (meta.len() > 0 || args.empty) {
+            if meta.is_file() {
+                total_files += 1;
+
+                if meta.len() == 0 && !args.empty {
+                    continue;
+                }
+
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;
@@ -178,6 +189,7 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
+
                 let p = entry.path();
 
                 paths.entry(meta.len())
@@ -191,18 +203,26 @@ fn main() -> anyhow::Result<()> {
     }
 
     if args.verbose {
-        eprintln!("{:?} pass one complete, found {} size-groups",
-            start.elapsed(), paths.len());
+        eprintln!("{:?} directory walks complete ({total_dirents} dirents, {total_files} files)",
+            start.elapsed());
+        let passed = paths.values().map(|group| group.len()).sum::<usize>();
+        eprintln!("...of which {passed} files passed filters");
     }
 
     // Drop all file size groups that contain no duplicates (have only one
     // member).
     //
     // This saves about 10% of runtime.
+    let paths_len_with_unique_sizes = paths.len();
     paths.retain(|_size, paths| paths.len() > 1);
 
     if args.verbose {
-        eprintln!("...of which {} had more than one member", paths.len());
+        let n_gone = paths_len_with_unique_sizes - paths.len();
+        eprintln!("...{n_gone} have unique sizes and can be eliminated");
+        let left = paths.values().map(|group| group.len()).sum::<usize>();
+        let maybe_dupes = left - paths.len();
+        eprintln!("...{maybe_dupes} candidates remain among {left} files");
+        eprintln!("{:?} starting prehashing pass (block size={PREHASH_SIZE})", start.elapsed());
     }
 
     // PASS TWO
@@ -219,7 +239,7 @@ fn main() -> anyhow::Result<()> {
     // This is constructed as a Rayon pipeline because (1) I find it reasonably
     // clear this way once I got used to it and (2) it's by far the
     // easiest-to-reach "go faster button."
-    let hashed_files: HashMap<blake3::Hash, Vec<&AnnotatedPath>> = paths.par_iter()
+    let mut hashed_files: HashMap<blake3::Hash, Vec<&AnnotatedPath>> = paths.par_iter()
         // Flatten the map into an iterator of paths to hash with filesize
         .flat_map(|(size, paths)| paths.par_iter().map(|x| (x, *size)))
         // Hash each path, producing a (path, hash) pair. Note that this can
@@ -262,18 +282,21 @@ fn main() -> anyhow::Result<()> {
 
     let unique_prehash_groups = hashed_files.len();
 
+    hashed_files.retain(|_hash, paths| paths.len() > 1);
+
     if args.verbose {
-        eprintln!("{:?} pass two complete, found {unique_prehash_groups} \
+        eprintln!("{:?} prehashing complete, found {unique_prehash_groups} \
             unique first blocks",
             start.elapsed());
-        let dupesets = hashed_files.values()
-            .filter(|paths| paths.len() > 1)
-            .count();
-        eprintln!("...of which {dupesets} are present in more than one file");
-        let dupes = hashed_files.values()
-            .map(|paths| paths.len().saturating_sub(1))
+        let uniques = unique_prehash_groups - hashed_files.len();
+        eprintln!("...of which {uniques} appear in only one file and can be eliminated");
+        let left = hashed_files.values()
+            .map(|paths| paths.len())
             .sum::<usize>();
-        eprintln!("...for a total of {dupes} possibly redundant files");
+        let dupes = left - paths.len();
+        eprintln!("...and so {dupes} candidates remain among {left} files");
+        eprintln!("{:?} starting full hashing pass",
+            start.elapsed());
     }
 
     // PASS THREE
@@ -329,7 +352,7 @@ fn main() -> anyhow::Result<()> {
         .reduce(HashMap::new, merge_hash_maps);
 
     if args.verbose {
-        eprintln!("{:?} pass three complete",
+        eprintln!("{:?} full hashing complete",
             start.elapsed());
     }
 

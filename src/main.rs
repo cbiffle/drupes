@@ -14,6 +14,8 @@ use std::fmt::Debug;
 
 use anyhow::{bail, Context as _};
 use clap::{Parser, ValueEnum};
+use console::style;
+use indicatif::ParallelProgressIterator as _;
 use rayon::{ThreadPoolBuilder, prelude::*};
 use size::Size;
 use jwalk::WalkDir;
@@ -82,6 +84,10 @@ struct Drupes {
     #[clap(short('j'), long, help_heading = "Extras")]
     num_threads: Option<usize>,
 
+    /// Set the I/O size used during full-file hashing.
+    #[clap(short('b'), long, help_heading = "Extras", default_value_t = 1048576)]
+    buf_size: usize,
+
     /// Enable additional output about what the program is doing.
     #[clap(short, long, help_heading = "Extras")]
     verbose: bool,
@@ -133,6 +139,12 @@ fn main() -> anyhow::Result<()> {
     }
     pool_builder.build_global()?;
 
+    let progress_style = indicatif::ProgressStyle::with_template(
+        "[{elapsed_precise}] {wide_bar:.magenta/blue} [ETA: {eta}]"
+    ).unwrap();
+
+    let n_passes= if args.paranoid { 4 } else { 3 };
+
     // PASS ONE
     //
     // Traverse the requested parts of the filesystem, collating files by size
@@ -155,7 +167,18 @@ fn main() -> anyhow::Result<()> {
     let mut total_dirents = 0;
     let mut total_files = 0;
 
+    let n_roots = args.roots.len();
+    eprintln!("{} walking {n_roots} root(s)",
+        style(format!("[1/{n_passes}]")).bold().dim(),
+    );
+
+    let walk_spinner_style = indicatif::ProgressStyle::with_template("    {spinner} {wide_msg} {elapsed_precise}")
+            .unwrap();
+
     for (root_index, root) in args.roots.iter().enumerate() {
+        let walk_spinner = indicatif::ProgressBar::new_spinner()
+            .with_style(walk_spinner_style.clone());
+        walk_spinner.set_message(root.display().to_string());
         if args.verbose {
             eprintln!("{:?} starting walk of root {root_index}: {}",
                 start.elapsed(), root.display());
@@ -163,6 +186,7 @@ fn main() -> anyhow::Result<()> {
 
         for entry in WalkDir::new(root) {
             total_dirents += 1;
+            walk_spinner.tick();
 
             let entry = entry
                 .with_context(|| format!("problem reading dirent in {}", root.display()))?;
@@ -200,13 +224,13 @@ fn main() -> anyhow::Result<()> {
                     });
             }
         }
+        walk_spinner.finish();
     }
+
 
     if args.verbose {
         eprintln!("{:?} directory walks complete ({total_dirents} dirents, {total_files} files)",
             start.elapsed());
-        let passed = paths.values().map(|group| group.len()).sum::<usize>();
-        eprintln!("...of which {passed} files passed filters");
     }
 
     // Drop all file size groups that contain no duplicates (have only one
@@ -216,10 +240,15 @@ fn main() -> anyhow::Result<()> {
     let paths_len_with_unique_sizes = paths.len();
     paths.retain(|_size, paths| paths.len() > 1);
 
+    let left = paths.values().map(|group| group.len()).sum::<usize>();
+
+    eprintln!("{} prefix hashing {left} candidates (out of {total_files} files)",
+        style(format!("[2/{n_passes}]")).bold().dim(),
+    );
+
     if args.verbose {
         let n_gone = paths_len_with_unique_sizes - paths.len();
         eprintln!("...{n_gone} have unique sizes and can be eliminated");
-        let left = paths.values().map(|group| group.len()).sum::<usize>();
         let maybe_dupes = left - paths.len();
         eprintln!("...{maybe_dupes} candidates remain among {left} files");
         eprintln!("{:?} starting prehashing pass (block size={PREHASH_SIZE})", start.elapsed());
@@ -239,9 +268,12 @@ fn main() -> anyhow::Result<()> {
     // This is constructed as a Rayon pipeline because (1) I find it reasonably
     // clear this way once I got used to it and (2) it's by far the
     // easiest-to-reach "go faster button."
+    let pass2bar = indicatif::ProgressBar::new(left as u64)
+        .with_style(progress_style.clone());
     let mut hashed_files: HashMap<blake3::Hash, Vec<&AnnotatedPath>> = paths.par_iter()
         // Flatten the map into an iterator of paths to hash with filesize
         .flat_map(|(size, paths)| paths.par_iter().map(|x| (x, *size)))
+        .progress_with(pass2bar)
         // Hash each path, producing a (path, hash) pair. Note that this can
         // fail to access the filesystem.
         //
@@ -272,17 +304,24 @@ fn main() -> anyhow::Result<()> {
         // Many hash-groups will only contain one path, and will be filtered out
         // below. Any group containing multiple paths needs to be hashed more
         // fully in the next pass.
-        .fold(HashMap::<blake3::Hash, Vec<&AnnotatedPath>>::new, |mut map, (hash, path)| {
+        .fold(HashMap::<blake3::Hash, Vec<&AnnotatedPath>>::default, |mut map, (hash, path)| {
             map.entry(hash).or_default().push(path);
             map
         })
         // Collapse the stream of hashmaps into one, merging hash groups as
         // required.
-        .reduce(HashMap::new, merge_hash_maps);
+        .reduce(HashMap::default, merge_hash_maps);
 
     let unique_prehash_groups = hashed_files.len();
 
     hashed_files.retain(|_hash, paths| paths.len() > 1);
+
+    let left = hashed_files.values()
+        .map(|paths| paths.len())
+        .sum::<usize>();
+    eprintln!("{} hashing {left} files that have non-unique first blocks",
+        style(format!("[3/{n_passes}]")).bold().dim(),
+    );
 
     if args.verbose {
         eprintln!("{:?} prehashing complete, found {unique_prehash_groups} \
@@ -290,9 +329,6 @@ fn main() -> anyhow::Result<()> {
             start.elapsed());
         let uniques = unique_prehash_groups - hashed_files.len();
         eprintln!("...of which {uniques} appear in only one file and can be eliminated");
-        let left = hashed_files.values()
-            .map(|paths| paths.len())
-            .sum::<usize>();
         let dupes = left - paths.len();
         eprintln!("...and so {dupes} candidates remain among {left} files");
         eprintln!("{:?} starting full hashing pass",
@@ -303,7 +339,9 @@ fn main() -> anyhow::Result<()> {
     //
     // For any files whose first `PREHASH_SIZE` bytes match at least one other
     // file, hash the entire contents to scan for differences later on.
-    let hashed_files = hashed_files.into_par_iter()
+    let pass3bar = indicatif::ProgressBar::new(left as u64)
+        .with_style(progress_style.clone());
+    let mut hashed_files = hashed_files.into_par_iter()
         // Ignore groups with only one member.
         .filter(|(_, paths)| paths.len() > 1)
         // Flatten the `prehash => vec of paths` map to a stream of `prehash,
@@ -314,6 +352,7 @@ fn main() -> anyhow::Result<()> {
         // We do, however, forward the prehash value on, so that we can use it
         // for keying below.
         .flat_map(|(hash, paths)| paths.into_par_iter().map(move |p| (hash, p)))
+        .progress_with(pass3bar)
         // Hash the tail of each file to produce `(path, hash)` pairs. Note that
         // this can fail to access the filesystem (again).
         //
@@ -326,7 +365,7 @@ fn main() -> anyhow::Result<()> {
         //
         // For files smaller than `PREHASH_SIZE`, we immediately finalize the
         // keyed hash without reading anything.
-        .map(|(prehash, path)| {
+        .map_with(vec![0; args.buf_size], |buf, (prehash, path)| {
             let mut f = File::open(&path.path)
                 .with_context(|| format!("unable to open: {}", path.path.display()))?;
             let mut hasher = blake3::Hasher::new_keyed(prehash.as_bytes());
@@ -334,7 +373,7 @@ fn main() -> anyhow::Result<()> {
             // Small files have already been completely hashed. Skip them.
             if f.metadata()?.len() > PREHASH_SIZE as u64 {
                 f.seek(std::io::SeekFrom::Start(PREHASH_SIZE as u64))?;
-                hasher.update_reader(f)?;
+                feed_hasher(buf, f, &mut hasher)?;
             }
             Ok::<_, anyhow::Error>((hasher.finalize(), path))
         })
@@ -350,6 +389,9 @@ fn main() -> anyhow::Result<()> {
         // Collapse the stream of hashmaps into one, merging hash groups as
         // required. This is also identical to the end of Pass Two.
         .reduce(HashMap::new, merge_hash_maps);
+
+    // Eliminate singleton sets.
+    hashed_files.retain(|_, files| files.len() > 1);
 
     if args.verbose {
         eprintln!("{:?} full hashing complete",
@@ -371,9 +413,14 @@ fn main() -> anyhow::Result<()> {
         // collision-resistant, and finding two files with the same length, same
         // BLAKE3 hash, and different contents would be a newsworthy event. It's
         // certainly possible, but rather unlikely.
-        eprintln!("paranoid mode: verifying file contents");
+        eprintln!("{} PARANOID MODE: doing byte-for-byte comparison of {} file groups",
+            style(format!("[4/{n_passes}]")).bold().dim(),
+            hashed_files.len(),
+        );
+        let parabar = indicatif::ProgressBar::new(hashed_files.len() as u64)
+            .with_style(progress_style.clone());
         hashed_files.par_iter()
-            .filter(|(_, files)| files.len() > 1)
+            .progress_with(parabar)
             .try_for_each(|(_, files)| {
                 // Arbitrarily choose the first file in each group as a
                 // "representative."
@@ -436,16 +483,13 @@ fn main() -> anyhow::Result<()> {
         let total_files_checked = paths.values().map(|v| v.len()).sum::<usize>();
 
         // How many hash-groups containing duplicates did we discover?
-        let set_count = hashed_files.values()
-            .filter(|files| files.len() > 1)
-            .count();
+        let set_count = hashed_files.len();
         // And how many duplicates, beyond the first in each group, did we find?
         let dupe_count = hashed_files.values()
-            .filter_map(|files| files.len().checked_sub(1))
+            .map(|files| files.len() - 1)
             .sum::<usize>();
         // How large are the duplicates on disk?
         let dupe_size = hashed_files.values()
-            .filter(|files| files.len() > 1)
             .try_fold(0, |sum, files| {
                 std::fs::metadata(&files[0].path)
                     .map(|meta| sum + meta.len() * (files.len() as u64 - 1))
@@ -502,31 +546,27 @@ fn main() -> anyhow::Result<()> {
 
         // Print filenames of each duplicate-group.
         for files in &groups {
-            if files.len() > 1 {
-                let mut files = files.iter();
-                // Implement the omit-first flag by skipping:
-                if args.omit_first {
-                    files.next();
-                }
+            let mut files = files.iter();
+            // Implement the omit-first flag by skipping:
+            if args.omit_first {
+                files.next();
+            }
 
-                for f in files {
-                    println!("{}", f.path.display());
-                }
-                if !args.omit_first {
-                    println!();
-                }
+            for f in files {
+                println!("{}", f.path.display());
+            }
+            if !args.omit_first {
+                println!();
             }
         }
 
         if args.delete {
             // The scary delete mode!
             for files in &groups {
-                if files.len() > 1 {
-                    for f in &files[1..] {
-                        println!("deleting: {}", f.path.display());
-                        if let Err(e) = std::fs::remove_file(&f.path) {
-                            eprintln!("error deleting {}: {e}", f.path.display());
-                        }
+                for f in &files[1..] {
+                    println!("deleting: {}", f.path.display());
+                    if let Err(e) = std::fs::remove_file(&f.path) {
+                        eprintln!("error deleting {}: {e}", f.path.display());
                     }
                 }
             }
@@ -578,6 +618,25 @@ fn squawk_errors<T, E: Debug>(result: Result<T, E>) -> Option<T> {
         Err(e) => {
             eprintln!("{e:?}");
             None
+        }
+    }
+}
+
+fn feed_hasher(
+    buf: &mut [u8],
+    mut reader: impl std::io::Read,
+    hasher: &mut blake3::Hasher,
+) -> std::io::Result<u64> {
+    let mut total = 0;
+    loop {
+        match reader.read(buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                total += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
     }
 }

@@ -118,6 +118,13 @@ struct AnnotatedPath {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    // SAFETY: `SIGPIPE` is guaranteed to be a valid signal, and `SIG_DFL` is
+    // guaranteed to be a valid signal handler.
+    unsafe {
+        let _ = libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+
     let start = Instant::now();
 
     let mut args = Drupes::parse();

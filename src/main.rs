@@ -118,6 +118,17 @@ struct AnnotatedPath {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    // SAFETY: `libc::signal` is unsafe because it can be used to introduce
+    // asynchronous execution in the form of signal handlers. When called with
+    // `SIG_DFL`, it _removes_ any existing signal handler, so this usage
+    // should always be safe. (We're removing the signal handler because std
+    // installs a sigpipe handler that causes an error message when the output
+    // is piped to e.g. `head`, which many people find annoying.)
+    unsafe {
+        let _ = libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+
     let start = Instant::now();
 
     let mut args = Drupes::parse();
